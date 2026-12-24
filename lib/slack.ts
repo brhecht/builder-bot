@@ -67,7 +67,6 @@ export async function getChannelMessages(
 ): Promise<SlackMessage[]> {
   const messages: SlackMessage[] = []
   let cursor: string | undefined
-  let joined = false
 
   do {
     const params: Record<string, string> = {
@@ -79,20 +78,18 @@ export async function getChannelMessages(
       params.latest = latest.toString()
       params.inclusive = 'false'
     }
-    if (cursor) params.next_cursor = cursor
+    if (cursor) params.cursor = cursor
 
     let data: Record<string, unknown>
     try {
       data = await slackGet('conversations.history', params)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      if (msg.includes('not_in_channel') && !joined) {
-        // Auto-join the channel and retry once (requires channels:join scope)
-        await joinChannel(channelId)
-        joined = true
-        continue
-      }
-      throw err
+      if (!msg.includes('not_in_channel')) throw err
+      // Auto-join the channel and retry once (requires channels:join scope).
+      // Retried here: a `continue` would test the empty cursor and end the loop.
+      await joinChannel(channelId)
+      data = await slackGet('conversations.history', params)
     }
 
     const msgs = (data.messages as SlackMessage[]) ?? []
@@ -109,17 +106,23 @@ export async function getChannelMessages(
   return messages
 }
 
-export async function getThreadReplies(channelId: string, ts: string): Promise<SlackReply[]> {
+// `oldest` / `latest` keep only the replies written inside that window, so an
+// older thread that woke up is judged on what is new in it.
+export async function getThreadReplies(
+  channelId: string,
+  ts: string,
+  oldest?: number,
+  latest?: number,
+): Promise<SlackReply[]> {
   try {
-    const data = await slackGet('conversations.replies', {
-      channel: channelId,
-      ts,
-      limit: '50',
-    })
+    const params: Record<string, string> = { channel: channelId, ts, limit: '200' }
+    if (oldest !== undefined) params.oldest = oldest.toString()
+    if (latest !== undefined) params.latest = latest.toString()
+    const data = await slackGet('conversations.replies', params)
     const msgs = (data.messages as SlackMessage[]) ?? []
-    // First message is the parent — skip it. Resolve display names for repliers
+    // Skip the parent and anything a bot wrote. Resolve display names for repliers
     // so the LLM can name them in the recap (avoids "one user noted" patterns).
-    const tail = msgs.slice(1)
+    const tail = msgs.filter((m) => m.ts !== ts && !isBotAuthored(m))
     return await Promise.all(
       tail.map(async (m) => ({
         user: m.user,

@@ -13,8 +13,8 @@ thing community members see in the morning. It must be glanceable in under
 final post — do not return prose, headers, bullets, or markdown.
 
 INPUT
-You receive a list of conversation candidates (#share-and-discuss +
-#what-im-building) and a list of intro candidates (#introductions). Each
+You receive a list of conversation candidates (every public channel where
+members talk) and a list of intro candidates (#introductions). Each
 candidate is annotated with author display name, reply count, and
 permalink. Reply candidates carry the replier's display name when Slack
 resolved it.
@@ -43,10 +43,13 @@ If there are zero qualifying conversations AND zero qualifying intros,
 return: {"conversations": [], "intros": []}
 
 TOP CONVERSATIONS RULES
-- 1 minimum, 4 maximum. Quality bar before count. Pick threads that have
-  3+ substantive replies/reactions OR are standalone build announcements
-  worth surfacing on their own. If only one qualifying thread exists, post
-  that one — better a thin recap than a skipped day.
+- 1 minimum, 8 maximum. Return EVERY candidate a member would want to know
+  about, up to 8. The input is already filtered for engagement, so a single
+  reply or reaction is enough. Drop a candidate only when it has no content
+  to summarize (a bare greeting, a scheduling note, a thank-you).
+- A candidate marked "Older post" was written before the day being covered
+  and is here because of its new replies. Its summary says what the thread is
+  about, and replier_sentence says what the new replies added.
 - Rank by reply count + reactions.
 - Author = Slack display name verbatim from the input. Do not abbreviate.
 - summary = exactly two sentences with two PERIODS. Concrete nouns and verbs.
@@ -217,7 +220,7 @@ function formatConversation(c: ConversationCandidate, index: number, maxReplies 
   return `--- Conversation ${index + 1} ---
 Channel: #${c.channel_name}
 Author: ${c.user_name}
-Reply count: ${c.reply_count}
+Reply count: ${c.reply_count}${c.older_post ? '\nOlder post: yes, only the new replies are listed' : ''}
 Permalink: ${c.permalink}
 Post: ${c.text}
 ${c.url_content ? `Linked URL content (truncated): ${c.url_content.slice(0, maxUrl)}` : '(no linked URL)'}
@@ -250,7 +253,7 @@ async function callClaude(input: GenerateInput, maxReplies: number, maxUrl: numb
 Apply your rules to the data below and return ONLY the JSON shape from your
 instructions. No preamble, no markdown, no code fences.
 
-=== CONVERSATION CANDIDATES (#share-and-discuss + #what-im-building) ===
+=== CONVERSATION CANDIDATES ===
 ${convoBlock}
 
 === INTRO CANDIDATES (#introductions, raw — apply self-intro filter) ===
@@ -258,7 +261,7 @@ ${introBlock}`
 
   const response = await client.messages.create({
     model: 'claude-sonnet-4-6',
-    max_tokens: 2048,
+    max_tokens: 4096,
     system: SYSTEM_PROMPT,
     messages: [{ role: 'user', content: userPrompt }],
   })
@@ -388,7 +391,8 @@ function buildConversationBullet(c: ConversationOut, cap: number, channelMap: Ma
   const channelLink = channelId ? `<#${channelId}|${channel}>` : `#${channel}`
 
   const bulletWithReplier = `• ${authorLink} (${channelLink}) — ${summary}${replier ? ' ' + replier : ''}`
-  if (bulletWithReplier.length <= cap) return bulletWithReplier
+  // Count what a reader sees: `<url|name>` shows only the name.
+  if (bulletWithReplier.replace(/<[^|>]*\|([^>]*)>/g, '$1').length <= cap) return bulletWithReplier
   return `• ${authorLink} (${channelLink}) — ${summary}`
 }
 

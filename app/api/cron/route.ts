@@ -34,7 +34,12 @@ const MAX_CATCHUP_DAYS = 3
 // recap (Chuck, Aug 21). Either condition qualifies. Env-tunable so the floor
 // can move without a deploy.
 const MIN_REPLIES_FOR_TOP = Number(process.env.BB_MIN_REPLIES ?? 1)
-const MIN_REACTIONS_FOR_TOP = Number(process.env.BB_MIN_REACTIONS ?? 2)
+const MIN_REACTIONS_FOR_TOP = Number(process.env.BB_MIN_REACTIONS ?? 1)
+
+// Slack's history call returns a thread only by the date of its first post. A
+// thread started last week that got replies yesterday is invisible unless we
+// look back past the window and check when it was last answered.
+const THREAD_LOOKBACK_DAYS = 14
 
 const CHANNELS = {
   INTRODUCE_YOURSELF: process.env.SLACK_CHANNEL_INTRODUCE_YOURSELF!,
@@ -44,11 +49,23 @@ const CHANNELS = {
   DAILY_RECAP: process.env.SLACK_DAILY_RECAP_CHANNEL_ID ?? 'C0AUS1Q7917',
 }
 
+// The other public channels where members talk. Left out until Dec 24 2026,
+// when Brian asked for the recap to catch more of the day's conversations.
+const MORE_CHANNELS: Record<string, string> = {
+  C0B0103K5PA: 'show-me-love',
+  C0B06MAR9QF: 'memes',
+  C0BGKGQ7SBH: 'events',
+  C0BJ3NV3K8F: 'asks',
+  C0BQXQPR97X: 'opportunities',
+  C0BR3FE62Q1: 'business-and-gtm',
+}
+
 const CHANNEL_NAMES: Record<string, string> = {
   [process.env.SLACK_CHANNEL_SHARE_AND_DISCUSS ?? '']: 'share-and-discuss',
   [process.env.SLACK_CHANNEL_WHAT_IM_BUILDING ?? '']: 'what-im-building',
   [process.env.SLACK_CHANNEL_GENERAL ?? '']: 'general',
   [process.env.SLACK_CHANNEL_INTRODUCE_YOURSELF ?? '']: 'introductions',
+  ...MORE_CHANNELS,
 }
 
 // DM-mode targets: Brian + Nico for now (testing). Comma-separated user/channel
@@ -102,7 +119,7 @@ export async function GET(req: NextRequest) {
   log(`Starting run — ${now.toFormat('cccc, LLLL d, HH:mm z')}`)
 
   // 1. Read KV state
-  const convChannels = [CHANNELS.SHARE_AND_DISCUSS, CHANNELS.WHAT_IM_BUILDING, CHANNELS.GENERAL]
+  const convChannels = [CHANNELS.SHARE_AND_DISCUSS, CHANNELS.WHAT_IM_BUILDING, CHANNELS.GENERAL, ...Object.keys(MORE_CHANNELS)]
   const allChannels = [CHANNELS.INTRODUCE_YOURSELF, ...convChannels]
 
   const [pendingIntros, lastPostedKeys, ...lastTimestamps] = await Promise.all([
@@ -148,7 +165,8 @@ export async function GET(req: NextRequest) {
   // 2. Fetch messages from all channels concurrently
   const [introResult, ...convResults] = await Promise.allSettled([
     getChannelMessages(CHANNELS.INTRODUCE_YOURSELF, windowStart[CHANNELS.INTRODUCE_YOURSELF], latestArg),
-    ...convChannels.map((ch) => getChannelMessages(ch, windowStart[ch], latestArg)),
+    ...convChannels.map((ch) =>
+      getChannelMessages(ch, windowStart[ch] - THREAD_LOOKBACK_DAYS * 86400, latestArg)),
   ])
 
   // 3. Build intro candidates with author + permalink. v2 prompt enforces the
@@ -240,6 +258,7 @@ export async function GET(req: NextRequest) {
   const noUrlCandidates: ConversationCandidate[] = []
   let droppedBotAuthored = 0
   let droppedNoEngagement = 0
+  let droppedAlreadyShown = 0
 
   for (let i = 0; i < convChannels.length; i++) {
     const channelId = convChannels[i]
@@ -256,16 +275,24 @@ export async function GET(req: NextRequest) {
       if (!msg.text || msg.text.trim().length < 30) continue
 
       // Engagement floor. Nothing on it yet is not a top conversation.
-      const reactionCount = (msg.reactions ?? []).reduce((sum, rx) => sum + (rx.count ?? 0), 0)
-      const replyCountRaw = msg.reply_count ?? 0
-      if (replyCountRaw < MIN_REPLIES_FOR_TOP && reactionCount < MIN_REACTIONS_FOR_TOP) {
+      // An older post counts only if somebody replied inside the window.
+      // Shown in the last recap: skip it before spending time on its thread and link.
+      if (dedupSet.has(makeDeepLink(channelId, msg.ts))) { droppedAlreadyShown++; continue }
+
+      const isOlderPost = Number(msg.ts) < windowStart[channelId]
+      if (isOlderPost && Number(msg.latest_reply ?? 0) < windowStart[channelId]) continue
+
+      const replies = msg.reply_count && msg.reply_count > 0
+        ? await getThreadReplies(channelId, msg.ts, windowStart[channelId], isOlderPost ? latestArg : undefined)
+        : []
+      const reactionCount = isOlderPost
+        ? 0 // reactions carry no date, so they cannot show that an older post is active again
+        : (msg.reactions ?? []).reduce((sum, rx) => sum + (rx.count ?? 0), 0)
+      const replyCount = isOlderPost ? replies.length : Math.max(replies.length, msg.reply_count ?? 0)
+      if (replyCount < MIN_REPLIES_FOR_TOP && reactionCount < MIN_REACTIONS_FOR_TOP) {
         droppedNoEngagement++
         continue
       }
-
-      const replies = msg.reply_count && msg.reply_count > 0
-        ? await getThreadReplies(channelId, msg.ts)
-        : []
 
       const userDisplay = await getUserName(msg.user ?? msg.username ?? 'unknown')
 
@@ -285,7 +312,8 @@ export async function GET(req: NextRequest) {
         user_name: userDisplay,
         text: msg.text,
         replies,
-        reply_count: msg.reply_count ?? 0,
+        reply_count: replyCount,
+        older_post: isOlderPost,
         permalink: makeDeepLink(channelId, msg.ts),
         url,
         url_content: urlContent,
@@ -315,7 +343,7 @@ export async function GET(req: NextRequest) {
   const allCandidates = allCandidatesRaw.filter(
     (c) => !dedupSet.has(c.permalink) && !(c.url && dedupSet.has(c.url))
   )
-  const droppedConvDupes = allCandidatesRaw.length - allCandidates.length
+  const droppedConvDupes = droppedAlreadyShown + allCandidatesRaw.length - allCandidates.length
   if (droppedConvDupes > 0) log(`Dedup: dropped ${droppedConvDupes} conversation candidate(s) seen yesterday`)
 
   const channelDiag: Record<string, number | string> = {}
@@ -349,8 +377,10 @@ export async function GET(req: NextRequest) {
 
   // Mark the window as covered up to its right edge, not up to now — otherwise
   // the next run's left edge swallows part of today.
-  const updateTimestamps = () =>
-    Promise.all(allChannels.map((ch) => setLastReported(ch, windowEnd)))
+  const updateTimestamps = async () => {
+    if (isDryRun) return // a dry run never moves the window of the real one
+    await Promise.all(allChannels.map((ch) => setLastReported(ch, windowEnd)))
+  }
 
   // 5. Carry forward intros that pre-date today (kept as PendingIntro for the
   //    legacy KV format). We surface their raw text + permalink to the LLM.
@@ -406,7 +436,7 @@ export async function GET(req: NextRequest) {
     }))
 
     await Promise.all([
-      setPendingIntros([...pendingIntros, ...newPending]),
+      isDryRun ? undefined : setPendingIntros([...pendingIntros, ...newPending]),
       updateTimestamps(),
     ])
 
@@ -472,9 +502,12 @@ export async function GET(req: NextRequest) {
       // Persist today's permalinks + URLs so tomorrow's run can dedupe against
       // them. Both lists feed the set: permalinks identify threads, URLs
       // identify shared links posted from different messages.
+      // Only what the post shows: a thread that did not fit today must stay
+      // eligible if it is still active tomorrow.
+      const shown = allCandidates.filter((c) => post.includes(c.permalink))
       const todaysKeys = [
-        ...allCandidates.map((c) => c.permalink),
-        ...allCandidates.map((c) => c.url ?? '').filter(Boolean),
+        ...shown.map((c) => c.permalink),
+        ...shown.map((c) => c.url ?? '').filter(Boolean),
         ...allIntros.map((i) => i.permalink).filter(Boolean),
       ]
       await Promise.all([
