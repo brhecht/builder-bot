@@ -12,6 +12,8 @@ export interface SlackMessage {
   type?: string
   subtype?: string
   reply_count?: number
+  // ts of the newest reply. Set by Slack on any message that has a thread.
+  latest_reply?: string
   // Set by Slack on anything posted through a bot token. Builder Bot's own
   // posts land in #general (the weekly BOW + leaderboard), so the daily recap
   // has to drop them or it cites itself.
@@ -53,7 +55,8 @@ export interface ConversationCandidate {
   user_name: string
   text: string
   replies: SlackReply[]
-  reply_count: number
+  reply_count: number // replies inside the window being reported
+  older_post?: boolean // posted before the window, back because of new replies
   permalink: string
   url?: string
   url_content?: string
